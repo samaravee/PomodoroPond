@@ -47,7 +47,7 @@
   <div class="panel">
     <div class="controls">
       <label>File
-        <select id="file"><option>home-final02.riv</option><option>play-v5.riv</option></select>
+        <select id="file"><option>newHome.riv</option><option>NewPlay.riv</option><option>home-final02.riv</option><option>play-v5.riv</option></select>
       </label>
       <label>Rive runtime
         <select id="rt">
@@ -129,7 +129,7 @@
   var P = new URLSearchParams(location.search);
   var cfg = {
     file: P.get("file") || "home-final02.riv",
-    rt: P.get("rt") || "2.49.4",
+    rt: P.get("rt") || "2.58.0",
     gpu: P.get("gpu") || "1",
     scale: P.get("scale") || "default",
     w: P.get("w") || "full",
