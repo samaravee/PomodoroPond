@@ -49,8 +49,8 @@ const TRAIL_SAT: f32 = 1.0;
 // hovering (hoverStrength). These settings turn that extra strength into a "deeper" look. The
 // effect fades in as the strength rises from 1 to 2, and stays at full from 2 upward. The depth is
 // remembered per trail point, so a pressed stroke stays deep as it fades, then eases back.
-const PRESS_DEPTH_SLOPE: f32 = 2.2;     // steeper sides = a deeper dent (1 = off)
-const PRESS_DEPTH_OPACITY: f32 = 3.0;   // shadow and highlight strength of the dent (1 = off)
+const PRESS_DEPTH_SLOPE: f32 = 1.5;     // steeper sides = a deeper dent (1 = off)
+const PRESS_DEPTH_OPACITY: f32 = 2.0;   // shadow and highlight strength of the dent (1 = off)
 const FOAM_PRESS_GAIN: f32 = 0.15;      // how much of the extra strength goes into white water (0 = none, 1 = all)
 // ================================================================================
 

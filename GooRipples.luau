@@ -20,6 +20,30 @@ local MAXT = 128           -- trail points (must match the shader)
 local STEP = 1 / 240       -- the boat is simulated in small fixed steps
 local STMAX = 4            -- highest wake strength the trail can carry (must match the shader)
 
+-- Dust particles (drawn under the water, pushed away by the boat)
+local NPART = 500           -- how many specks
+local P_MIN_R = 1.3         -- smallest speck radius (px)
+local P_MAX_R = 4.5         -- largest speck radius (px), front layer
+local P_SIZE_BIAS = 2.4     -- >1 makes most specks small, a few large
+local P_OPACITY = 0.45      -- max opacity of a speck (0..1)
+local P_LAYERS = 6          -- depth layers (1 = flat, more = more parallax)
+local P_DEEPEST = 0.3       -- how strongly the BACK layer reacts (front layer = 1.0)
+local P_DEEP_FADE = 0.35    -- opacity of the back layer relative to the front
+local P_DEEP_SMALL = 0.6    -- size of the back layer relative to the front
+local P_PUSH_IDLE = 22      -- push radius when the boat is still (px, front layer)
+local P_PUSH_FAST = 47      -- push radius at full speed (px, front layer)
+local P_STIFF = 0.10        -- hard snap of the distance constraint (0 = never teleports)
+local P_ACCEL = 30          -- soft shove: builds outward velocity gradually (px/s^2 per px of overlap)
+local P_EASE_IN = 8         -- how fast the push ramps up (lower = gentler start)
+local P_FLING = 0.24         -- extra outward velocity picked up when pushed
+local P_DAMP = 2.2          -- velocity damping, front layer (back layers settle faster)
+local P_HOME = 0.35         -- how strongly specks drift back to where they started
+local P_DRIFT = 5           -- gentle ambient wander (px/s)
+local P_CLICK_R = 150       -- click shove radius (px)
+local P_CLICK_V = 260       -- click shove speed (px/s, front layer)
+local P_SLOSH = 0           -- how far the whole-surface slosh slides the dust (parallax)
+local P_COLOR = { 225, 210, 175 } -- dust tint (r, g, b, 0..255)
+
 -- Byte layout of the uniform buffer (must match `struct Uniforms` in the shader).
 -- WGSL rules: vec2 aligns to 8, vec4 and array elements to 16.
 local UBO_SIZE = 2480
@@ -105,6 +129,22 @@ type GooRipples = {
 
   -- Whole-surface slosh springs
   sl: { Spring },
+
+  -- Dust particles
+  pX: { number },
+  pY: { number },
+  pVX: { number },
+  pVY: { number },
+  pHX: { number },
+  pHY: { number },
+  pR: { number },
+  pA: { number },
+  pPh: { number },
+  pAct: { number }, -- push activation 0..1 (eases the push in)
+  pD: { number }, -- depth 0..1 (1 = front layer)
+  dustPath: Path?,
+  dustPaint: Paint?,
+  dustM: Mat2D?,
 }
 
 -- Canvas size in pixels. The shader always works in the full width x height space (the
@@ -133,6 +173,20 @@ local function pushPoint(self: GooRipples, x: number, y: number, t: number, w: n
   self.ptW[i] = w
 end
 
+-- Shove nearby specks outward from a click
+local function shoveParticles(self: GooRipples, x: number, y: number)
+  for i = 1, NPART do
+    local dx = self.pX[i] - x
+    local dy = self.pY[i] - y
+    local d = math.sqrt(dx * dx + dy * dy) + 0.001
+    if d < P_CLICK_R then
+      local k = (1 - d / P_CLICK_R) * P_CLICK_V * self.pD[i] / d
+      self.pVX[i] += dx * k
+      self.pVY[i] += dy * k
+    end
+  end
+end
+
 -- Each click spawns 1-3 rings a little apart in time, each a bit weaker than the last
 local function addClick(self: GooRipples, x: number, y: number)
   -- a small kick so the whole surface answers the disturbance
@@ -140,6 +194,8 @@ local function addClick(self: GooRipples, x: number, y: number)
     local sign = if math.random() < 0.5 then -1 else 1
     m.v += sign * (if i % 2 == 1 then 0.9 else 0.7)
   end
+
+  shoveParticles(self, x, y)
 
   local n = math.random(1, 3)
   local delay = 0
@@ -166,6 +222,63 @@ local function stepSlosh(self: GooRipples, dt: number)
   end
 end
 
+-- Move every speck one step: ambient drift, distance constraint against the boat, damping
+local function stepParticles(self: GooRipples, dt: number)
+  local bx, by = self.bx, self.by
+  local active = self.boatReady and self.hasPointer
+  local reach = P_PUSH_IDLE + (P_PUSH_FAST - P_PUSH_IDLE) * clamp(self.spf / 600, 0, 1)
+  local t = self.time
+  for i = 1, NPART do
+    local x, y = self.pX[i], self.pY[i]
+    local vx, vy = self.pVX[i], self.pVY[i]
+    local ph = self.pPh[i]
+    local dep = self.pD[i]
+    local damp = math.exp(-P_DAMP * (1.8 - 0.8 * dep) * dt) -- back layers settle faster
+    local rx = dep -- reaction strength for this layer
+
+    -- ambient wander + weak pull back home
+    vx += (math.sin(t * 0.7 + ph) * P_DRIFT * dep + (self.pHX[i] - x) * P_HOME) * dt
+    vy += (math.cos(t * 0.6 + ph * 1.7) * P_DRIFT * dep + (self.pHY[i] - y) * P_HOME) * dt
+
+    -- distance constraint: a speck may not sit closer than `reach` to the boat
+    if active then
+      local dx = x - bx
+      local dy = y - by
+      local d = math.sqrt(dx * dx + dy * dy) + 0.001
+      local r = reach * rx + self.pR[i]
+      if d < r then
+        -- ease in: the push ramps up from 0 instead of acting at full strength at once
+        local act = math.min(1, self.pAct[i] + P_EASE_IN * dt)
+        self.pAct[i] = act
+        local nx, ny = dx / d, dy / d
+        local pen = r - d
+        local hard = pen * P_STIFF * rx * act -- small hard floor
+        x += nx * hard
+        y += ny * hard
+        local a = pen * P_ACCEL * rx * act -- soft shove: builds velocity gradually
+        vx += nx * a * dt + nx * hard * P_FLING + self.bvx * 0.002 * rx * act
+        vy += ny * a * dt + ny * hard * P_FLING + self.bvy * 0.002 * rx * act
+      else
+        self.pAct[i] = math.max(0, self.pAct[i] - P_EASE_IN * dt)
+      end
+    else
+      self.pAct[i] = 0
+    end
+
+    vx *= damp
+    vy *= damp
+    x += vx * dt
+    y += vy * dt
+
+    -- wrap around the area so the field never empties
+    if x < -10 then x += self.width + 20 elseif x > self.width + 10 then x -= self.width + 20 end
+    if y < -10 then y += self.height + 20 elseif y > self.height + 10 then y -= self.height + 20 end
+
+    self.pX[i], self.pY[i] = x, y
+    self.pVX[i], self.pVY[i] = vx, vy
+  end
+end
+
 -- Put the boat under the pointer and start a fresh trail
 local function teleport(self: GooRipples, x: number, y: number)
   self.tx = x
@@ -187,6 +300,11 @@ end
 
 function init(self: GooRipples, context: Context): boolean
   self.ctx = context
+  for i = 1, NPART do
+    local x = math.random() * self.width
+    local y = math.random() * self.height
+    self.pX[i], self.pY[i], self.pHX[i], self.pHY[i] = x, y, x, y
+  end
   self.cw, self.ch = canvasSize(self)
 
   self.canvas = context:gpuCanvas({ width = self.cw, height = self.ch })
@@ -221,6 +339,27 @@ function init(self: GooRipples, context: Context): boolean
         .. tostring(shader ~= nil)
     )
   end
+
+  -- Dust: one soft round paint and one unit-circle path, reused for every speck
+  local k = 0.5523
+  local dp = Path.new()
+  dp:moveTo(Vector.xy(1, 0))
+  dp:cubicTo(Vector.xy(1, k), Vector.xy(k, 1), Vector.xy(0, 1))
+  dp:cubicTo(Vector.xy(-k, 1), Vector.xy(-1, k), Vector.xy(-1, 0))
+  dp:cubicTo(Vector.xy(-1, -k), Vector.xy(-k, -1), Vector.xy(0, -1))
+  dp:cubicTo(Vector.xy(k, -1), Vector.xy(1, -k), Vector.xy(1, 0))
+  dp:close()
+  self.dustPath = dp
+  local c = P_COLOR
+  self.dustPaint = Paint.with({
+    style = 'fill',
+    gradient = Gradient.radial(Vector.xy(0, 0), 1, {
+      { position = 0, color = Color.rgba(c[1], c[2], c[3], 255) },
+      { position = 0.55, color = Color.rgba(c[1], c[2], c[3], 200) },
+      { position = 1, color = Color.rgba(c[1], c[2], c[3], 0) },
+    }),
+  })
+  self.dustM = Mat2D.withScale(1, 1)
 
   self.data = buffer.create(UBO_SIZE)
   self.sampler = ImageSampler('clamp', 'clamp', 'bilinear')
@@ -304,6 +443,7 @@ function advance(self: GooRipples, seconds: number): boolean
   end
 
   stepSlosh(self, math.min(fdt, 0.033))
+  stepParticles(self, math.min(fdt, 0.033))
   return true
 end
 
@@ -351,6 +491,28 @@ local function upload(self: GooRipples)
   ubo:write(b)
 end
 
+-- Draw every speck with one shared path and paint
+local function drawDust(self: GooRipples, renderer: Renderer)
+  local dp, dpaint, dm = self.dustPath, self.dustPaint, self.dustM
+  if dp and dpaint and dm then
+    -- the whole-surface slosh slides the dust, the front layer the most (parallax)
+    local sx = (self.sl[1].x + self.sl[2].x) * 40 * P_SLOSH
+    local sy = (self.sl[3].x + self.sl[4].x) * 40 * P_SLOSH
+    for i = 1, NPART do
+      local r = self.pR[i]
+      dm.xx = r
+      dm.yy = r
+      dm.tx = self.pX[i] + sx * self.pD[i]
+      dm.ty = self.pY[i] + sy * self.pD[i]
+      renderer:save()
+      renderer:transform(dm)
+      renderer:modulateOpacity(self.pA[i])
+      renderer:drawPath(dp, dpaint)
+      renderer:restore()
+    end
+  end
+end
+
 function draw(self: GooRipples, renderer: Renderer)
   local canvas = self.canvas
   local pipeline = self.pipeline
@@ -363,6 +525,11 @@ function draw(self: GooRipples, renderer: Renderer)
   if not self.loggedDraw then
     self.loggedDraw = true
     print('GooRipples: first draw, showBackground = ' .. tostring(self.showBackground))
+  end
+
+  -- Dust goes under the water (over it only when the built-in backdrop is on, or it would be hidden)
+  if not self.showBackground then
+    drawDust(self, renderer)
   end
 
   -- Render the shader into the GPU canvas (transparent where the water has no effect)
@@ -382,6 +549,10 @@ function draw(self: GooRipples, renderer: Renderer)
     renderer:transform(Mat2D.withScale(self.width / self.cw, self.height / self.ch))
     renderer:drawImage(canvas.image, self.sampler, 'srcOver', 1)
     renderer:restore()
+  end
+
+  if self.showBackground then
+    drawDust(self, renderer)
   end
 end
 
@@ -461,6 +632,35 @@ return function(): Node<GooRipples>
     { axis = 2, w = 2 * math.pi * 0.95, z = 0.14, amp = 0.30, x = 0, v = 0 },
   }
 
+  -- Dust field: scattered across the default area (re-scattered on first advance if the size differs)
+  local pX: { number } = {}
+  local pY: { number } = {}
+  local pVX: { number } = {}
+  local pVY: { number } = {}
+  local pHX: { number } = {}
+  local pHY: { number } = {}
+  local pR: { number } = {}
+  local pA: { number } = {}
+  local pPh: { number } = {}
+  local pD: { number } = {}
+  local pAct: { number } = {}
+  for i = 1, NPART do
+    local x = math.random() * 800
+    local y = math.random() * 600
+    pX[i], pY[i], pHX[i], pHY[i] = x, y, x, y
+    pVX[i], pVY[i] = 0, 0
+    -- layer 0 = back ... P_LAYERS-1 = front; depth runs P_DEEPEST .. 1
+    local layer = math.random(0, P_LAYERS - 1)
+    local dep = if P_LAYERS > 1 then P_DEEPEST + (1 - P_DEEPEST) * layer / (P_LAYERS - 1) else 1
+    pD[i] = dep
+    pAct[i] = 0
+    local size = P_MIN_R + (P_MAX_R - P_MIN_R) * math.random() ^ P_SIZE_BIAS
+    pR[i] = size * (P_DEEP_SMALL + (1 - P_DEEP_SMALL) * (dep - P_DEEPEST) / math.max(1 - P_DEEPEST, 0.001))
+    pA[i] = P_OPACITY * (0.35 + 0.65 * math.random())
+      * (P_DEEP_FADE + (1 - P_DEEP_FADE) * (dep - P_DEEPEST) / math.max(1 - P_DEEPEST, 0.001))
+    pPh[i] = math.random() * 6.283
+  end
+
   return {
     -- Inputs
     width = 800,
@@ -519,6 +719,21 @@ return function(): Node<GooRipples>
     clIdx = 0,
 
     sl = sl,
+
+    pX = pX,
+    pY = pY,
+    pVX = pVX,
+    pVY = pVY,
+    pHX = pHX,
+    pHY = pHY,
+    pR = pR,
+    pA = pA,
+    pPh = pPh,
+    pD = pD,
+    pAct = pAct,
+    dustPath = nil,
+    dustPaint = nil,
+    dustM = nil,
 
     init = init,
     advance = advance,
